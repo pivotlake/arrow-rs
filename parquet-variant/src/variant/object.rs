@@ -400,6 +400,23 @@ impl<'m, 'v> VariantObject<'m, 'v> {
         })
     }
 
+    /// Fallible iteration over (field id, value) pairs of this object, in the same order as
+    /// [`Self::iter`], performing only shallow (constant-cost) validation of field values.
+    ///
+    /// A caller that routes fields by their dictionary entry can skip the name lookup
+    /// [`Self::iter`] performs for every field. Reach for this over [`Self::iter_try`] when the
+    /// object itself is already validated, since its validation walked every descendant and a
+    /// second full walk per field repeats that work.
+    pub fn iter_try_with_field_ids_and_shallow_validation(
+        &self,
+    ) -> impl Iterator<Item = Result<(u32, Variant<'m, 'v>), ArrowError>> + '_ {
+        (0..self.len()).map(|i| {
+            let field_id = self.try_field_id(i)?;
+            let value = self.try_field_with_shallow_validation(i)?;
+            Ok((field_id, value))
+        })
+    }
+
     /// Fallible iteration over the fields of this object.
     pub fn iter_try(
         &self,
