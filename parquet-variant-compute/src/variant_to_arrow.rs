@@ -36,7 +36,8 @@ use arrow::compute::{CastOptions, DecimalCast};
 use arrow::datatypes::{self, DataType, DecimalType};
 use arrow::error::{ArrowError, Result};
 use arrow_schema::{FieldRef, Fields, TimeUnit};
-use parquet_variant::{Variant, VariantPath};
+use parquet_variant::{Variant, VariantPath, VariantPathElement};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Builder for converting variant values into strongly typed Arrow arrays.
@@ -139,10 +140,7 @@ pub(crate) fn make_variant_to_arrow_row_builder<'a>(
 
     // Wrap with path extraction if needed
     if !path.is_empty() {
-        builder = WithPath(VariantPathRowBuilder {
-            builder: Box::new(builder),
-            path,
-        })
+        builder = WithPath(VariantPathRowBuilder::new(builder, path))
     };
 
     Ok(builder)
@@ -662,18 +660,109 @@ impl<'a> ArrayVariantToArrowRowBuilder<'a> {
 
 /// A thin wrapper whose only job is to extract a specific path from a variant value and pass the
 /// result to a nested builder.
+///
+/// The path's field names are resolved to dictionary ids once per distinct metadata dictionary
+/// and reused for every later row that presents the same dictionary. A dictionary-encoded
+/// metadata column hands out one shared block per distinct value, so the dictionary's address
+/// identifies it, and a batch holds a few hundred distinct dictionaries at most. Each row's
+/// objects are then walked by comparing ids instead of decoding and comparing field names.
 pub(crate) struct VariantPathRowBuilder<'a> {
     builder: Box<VariantToArrowRowBuilder<'a>>,
     path: VariantPath<'a>,
+    /// The path resolved against each dictionary seen so far, keyed by the dictionary's address
+    /// and length. `None` means one of the path's field names is absent from that dictionary,
+    /// which makes the path missing in every row that uses it. The builder lives for one batch,
+    /// whose buffers outlive it, so an address cannot come to mean different bytes.
+    resolutions: HashMap<(usize, usize), Option<Vec<ResolvedPathElement>>>,
+}
+
+/// Inline byte views place each row's bytes at a distinct address, so a batch of tiny
+/// dictionaries would grow the map by a row per row; clearing it past this size bounds that.
+const MAX_CACHED_DICTIONARIES: usize = 4096;
+
+enum ResolvedPathElement {
+    Field(u32),
+    Index(usize),
+}
+
+/// The dictionary id of `name`, comparing raw name bytes so no entry is decoded or validated
+/// as a string: a binary search when the dictionary is sorted, a scan otherwise.
+fn find_field_id(metadata: &parquet_variant::VariantMetadata<'_>, name: &[u8]) -> Option<u32> {
+    let entries = metadata.len();
+    if metadata.is_sorted() {
+        let (mut low, mut high) = (0, entries);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match metadata.name_bytes(middle).ok()?.cmp(name) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Some(middle as u32),
+            }
+        }
+        None
+    } else {
+        (0..entries)
+            .find(|&i| metadata.name_bytes(i).is_ok_and(|bytes| bytes == name))
+            .map(|i| i as u32)
+    }
 }
 
 impl<'a> VariantPathRowBuilder<'a> {
+    fn new(builder: VariantToArrowRowBuilder<'a>, path: VariantPath<'a>) -> Self {
+        Self {
+            builder: Box::new(builder),
+            path,
+            resolutions: HashMap::new(),
+        }
+    }
+
     fn append_null(&mut self) -> Result<()> {
         self.builder.append_null()
     }
 
+    /// Resolves the path against the row's dictionary, reusing an earlier row's resolution when
+    /// it presented the same dictionary.
+    fn resolve(&mut self, value: &Variant<'_, '_>) -> &Option<Vec<ResolvedPathElement>> {
+        let metadata = value.metadata();
+        let dictionary = metadata.as_bytes();
+        let key = (dictionary.as_ptr() as usize, dictionary.len());
+        if self.resolutions.len() >= MAX_CACHED_DICTIONARIES {
+            self.resolutions.clear();
+        }
+        self.resolutions.entry(key).or_insert_with(|| {
+            self.path
+                .iter()
+                .map(|element| match element {
+                    VariantPathElement::Field { name } => {
+                        find_field_id(metadata, name.as_bytes()).map(ResolvedPathElement::Field)
+                    }
+                    VariantPathElement::Index { index } => Some(ResolvedPathElement::Index(*index)),
+                })
+                .collect()
+        })
+    }
+
+    fn follow_path<'m, 'v>(
+        resolved: &[ResolvedPathElement],
+        value: Variant<'m, 'v>,
+    ) -> Option<Variant<'m, 'v>> {
+        resolved
+            .iter()
+            .try_fold(value, |value, element| match (element, value) {
+                (ResolvedPathElement::Field(id), Variant::Object(object)) => {
+                    object.get_by_field_id(*id)
+                }
+                (ResolvedPathElement::Field(_), _) => None,
+                (ResolvedPathElement::Index(index), value) => value.get_list_element(*index),
+            })
+    }
+
     fn append_value(&mut self, value: Variant<'_, '_>) -> Result<bool> {
-        match value.get_path(&self.path) {
+        let followed = match self.resolve(&value) {
+            Some(resolved) => Self::follow_path(resolved, value),
+            None => None,
+        };
+        match followed {
             // A JSON null at the end of the path becomes an Arrow null for a
             // typed target, the same as a JSON null at the top level of a
             // typed read. Only a variant output keeps it as a present null.
