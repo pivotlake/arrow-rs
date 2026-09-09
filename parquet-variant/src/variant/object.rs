@@ -434,6 +434,22 @@ impl<'m, 'v> VariantObject<'m, 'v> {
         let i = try_binary_search_range_by(0..self.len(), cmp)?.ok()?;
         self.field(i)
     }
+
+    /// Returns the field value whose metadata dictionary id is `id`, without decoding any field
+    /// name. A caller that resolves a name to its id once per dictionary can then look it up in
+    /// every object sharing that dictionary by comparing integers.
+    ///
+    /// Object fields are ordered by name. That is dictionary order only for a sorted dictionary,
+    /// which allows a binary search over the ids; an unsorted dictionary takes a scan.
+    pub fn get_by_field_id(&self, id: u32) -> Option<Variant<'m, 'v>> {
+        let i = if self.metadata.is_sorted() {
+            let cmp = |i| Some(self.field_id(i)?.cmp(&id));
+            try_binary_search_range_by(0..self.len(), cmp)?.ok()?
+        } else {
+            (0..self.len()).find(|&i| self.field_id(i) == Some(id))?
+        };
+        self.field(i)
+    }
 }
 
 // Custom implementation of PartialEq for variant objects
@@ -587,6 +603,29 @@ mod tests {
         let variant_obj = variant.as_object().unwrap();
         assert_eq!(variant_obj.len(), 1);
         assert_eq!(variant_obj.get(""), Some(Variant::from(42)));
+    }
+
+    /// Looking a field up by its dictionary id finds the same value as looking it up by name,
+    /// whether the dictionary is sorted (ids in name order) or not.
+    #[test]
+    fn test_variant_object_get_by_field_id() {
+        for names in [["a", "b", "c"], ["c", "a", "b"]] {
+            let mut builder = VariantBuilder::new();
+            let mut object = builder.new_object();
+            for (i, name) in names.iter().enumerate() {
+                object.insert(*name, i as i32);
+            }
+            object.finish();
+            let (metadata, value) = builder.finish();
+
+            let variant = Variant::try_new(&metadata, &value).unwrap();
+            let object = variant.as_object().unwrap();
+            for name in names {
+                let (id, _) = object.metadata.get_entry(name).unwrap();
+                assert_eq!(object.get_by_field_id(id), object.get(name));
+            }
+            assert_eq!(object.get_by_field_id(99), None);
+        }
     }
 
     #[test]
