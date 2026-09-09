@@ -571,11 +571,21 @@ impl<'a> VariantPathRowBuilder<'a> {
     }
 
     fn append_value(&mut self, value: Variant<'_, '_>) -> Result<bool> {
-        if let Some(v) = value.get_path(&self.path) {
-            self.builder.append_value(v)
-        } else {
-            self.builder.append_null()?;
-            Ok(false)
+        match value.get_path(&self.path) {
+            // A JSON null at the end of the path becomes an Arrow null for a
+            // typed target, the same as a JSON null at the top level of a
+            // typed read. Only a variant output keeps it as a present null.
+            Some(Variant::Null)
+                if !matches!(*self.builder, VariantToArrowRowBuilder::BinaryVariant(_)) =>
+            {
+                self.builder.append_null()?;
+                Ok(false)
+            }
+            Some(v) => self.builder.append_value(v),
+            None => {
+                self.builder.append_null()?;
+                Ok(false)
+            }
         }
     }
 
