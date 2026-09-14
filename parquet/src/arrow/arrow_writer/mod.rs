@@ -235,6 +235,15 @@ impl<W: Write + Send> ArrowWriter<W> {
     ) -> Result<Self> {
         let mut props = options.properties;
 
+        // The property exists for source compatibility with upstream; honoring
+        // it silently by writing conventional pages would hand back a file that
+        // is not what was asked for.
+        if props.content_defined_chunking().is_some() {
+            return Err(nyi_err!(
+                "content-defined chunking is not implemented by this parquet fork"
+            ));
+        }
+
         let schema = if let Some(parquet_schema) = options.schema_descr {
             parquet_schema.clone()
         } else {
