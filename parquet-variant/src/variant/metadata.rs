@@ -375,12 +375,14 @@ impl<'m> VariantMetadata<'m> {
                     current_offset = next_offset;
                 }
             } else {
-                // Validate offsets are in-bounds and monotonically increasing
+                // Validate offsets are in-bounds and never decrease. An empty string
+                // repeats the offset before it, and an unsorted dictionary may hold one
+                // anywhere.
                 //
                 // Since shallow validation ensures the first and last offsets are in bounds,
-                // we can also verify all offsets are in-bounds by checking if
-                // offsets are monotonically increasing
-                if !offsets.is_sorted_by(|a, b| a < b) {
+                // we can also verify all offsets are in-bounds by checking that
+                // no offset is smaller than the one before it
+                if !offsets.is_sorted_by(|a, b| a <= b) {
                     return Err(ArrowError::InvalidArgumentError(
                         "offsets not monotonically increasing".to_string(),
                     ));
@@ -695,6 +697,24 @@ mod tests {
             matches!(err, ArrowError::InvalidArgumentError(_)),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn empty_string_is_valid_anywhere_in_an_unsorted_dictionary() {
+        let bytes = &[
+            0b0000_0001, // header: offset_size_minus_one=0, ordered=0, version=1
+            2,
+            0x00,
+            0x02,
+            0x02, // the empty string starts and ends where "hi" ends
+            b'h',
+            b'i',
+        ];
+
+        let metadata = VariantMetadata::try_new(bytes).unwrap();
+
+        assert_eq!(&metadata[0], "hi");
+        assert_eq!(&metadata[1], "");
     }
 
     #[test]
