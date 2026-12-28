@@ -25,6 +25,7 @@ use arrow_schema::{ArrowError, DataType, FieldRef};
 use parquet_variant::{VariantPath, VariantPathElement};
 
 use crate::VariantArray;
+use crate::unshred_variant::unshred_variant;
 use crate::variant_array::BorrowedShreddingState;
 use crate::variant_to_arrow::make_variant_to_arrow_row_builder;
 
@@ -273,6 +274,18 @@ fn shredded_get_path(
             children,
             struct_nulls,
         )?));
+    }
+
+    // A shredded object or list has no variant bytes for a row to borrow, so
+    // fold it back into bytes before reading it as the requested type. An
+    // object then answers a primitive type exactly as an unshredded one does:
+    // a strict cast fails and a safe cast yields NULL.
+    if target
+        .typed_value_field()
+        .is_some_and(|typed_value| typed_value.data_type().is_nested())
+    {
+        let unshredded = unshred_variant(&target)?;
+        return shred_basic_variant(unshredded, VariantPath::default(), Some(as_field));
     }
 
     // Not a struct, so directly shred the variant as the requested type
@@ -1884,6 +1897,40 @@ mod test {
         // Should get Int32Array
         let expected: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), Some(42)]));
         assert_eq!(&result, &expected);
+    }
+
+    /// A shredded object is not an integer: a strict read fails as it does
+    /// for the same object held as variant bytes, and a safe read yields NULL.
+    #[test]
+    fn test_shredded_object_as_int64() {
+        use crate::{ShreddedSchemaBuilder, json_to_variant, shred_variant};
+        let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"x":1,"y":"foo"}"#, r#"{}"#]));
+        let schema = ShreddedSchemaBuilder::new()
+            .with_path("x", &DataType::Int64)
+            .unwrap()
+            .build();
+        let array: ArrayRef = shred_variant(&json_to_variant(&json).unwrap(), &schema)
+            .unwrap()
+            .into();
+        let field = FieldRef::from(Field::new("item", DataType::Int64, true));
+
+        let strict = variant_get(
+            &array,
+            GetOptions::new()
+                .with_as_type(Some(field.clone()))
+                .with_cast_options(CastOptions {
+                    safe: false,
+                    format_options: FormatOptions::default(),
+                }),
+        );
+        let safe = variant_get(&array, GetOptions::new().with_as_type(Some(field))).unwrap();
+
+        let error = strict.unwrap_err().to_string();
+        assert!(
+            error.contains("Failed to extract primitive of type Int64"),
+            "{error}"
+        );
+        assert_eq!(safe.null_count(), 2);
     }
 
     /// Helper function to create a shredded variant array representing objects
